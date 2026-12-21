@@ -6,7 +6,7 @@
 
 HID controller with joystick (4 ways and push). There are two functionalities to choose:
 
-- left mouse click, right mouse click, wheel up and wheel down as joystick axis and push to recover from deep sleep
+- left mouse click, right mouse click, wheel up and wheel down as joystick axis; left or right click also wakes the ring from deep sleep
 - joystick as mouse movement and left click by push
 
 Built on the basis of the "[Seeed Studio XIAO nRF52840](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)" microcontroller and programmed in CircuitPython. Controller connects with PC by Bluetooth.
@@ -49,7 +49,7 @@ Of course, different configurations are possible for the Left and right Ring.
 - by long press (around 10 seconds) left or right clicks
 - automatically after about 15 minutes of inactivity
 
-Waking up occurs by clicking the joystick.
+Waking up occurs by a left or right click. The ring restarts and reconnects in a few seconds, so the click that wakes it is not sent to the computer. In pointer movement mode only the reset button wakes it.
 
 ## Pre-work with the microcontroller
 

@@ -325,14 +325,25 @@ def enter_sleep():
     blue_led.value = False
     time.sleep(0.2)
     blue_led.value = True
-    # Set up a wakeup alarm
+    # Set up wakeup alarms
     if config['mouse_movement']:
-        switch_alarm = alarm.pin.PinAlarm(pin=board.D0, value=False, edge=False, pull=True) # fake pin, not connected
+        wake_alarms = (alarm.pin.PinAlarm(pin=board.D0, value=False, edge=False, pull=True),) # fake pin, not connected
     else:
-        switch_alarm = alarm.pin.PinAlarm(pin=config['power_btn'], value=False, edge=False, pull=True)
-    # Enter sleep until the alarm is triggered
+        # wake on left or right click. Wait until both are released first,
+        # otherwise the button held to enter sleep would wake the ring at once
+        while left_BTN.value is False or right_BTN.value is False:
+            time.sleep(0.01)
+        time.sleep(0.2)  # let the contacts settle
+        left_BTN.deinit()   # free the pins for the wake alarms
+        right_BTN.deinit()
+        # at most 2 pin alarms keep the nRF52840's low-power pin sensing in sleep
+        wake_alarms = (
+            alarm.pin.PinAlarm(pin=config['left_btn'], value=False, edge=False, pull=True),
+            alarm.pin.PinAlarm(pin=config['right_btn'], value=False, edge=False, pull=True),
+        )
+    # Enter sleep until an alarm is triggered
     log('info', "Enter to Deep Sleep")
-    alarm.exit_and_deep_sleep_until_alarms(switch_alarm)
+    alarm.exit_and_deep_sleep_until_alarms(*wake_alarms)
 
 
 ###########
