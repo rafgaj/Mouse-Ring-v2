@@ -12,6 +12,7 @@ from seeed_xiao_nrf52840 import Battery
 from adafruit_ble.services.standard import BatteryService
 
 # imports needed for bluetooth
+import _bleio
 import adafruit_ble
 from adafruit_ble.advertising import Advertisement
 from adafruit_ble.advertising.standard import ProvideServicesAdvertisement
@@ -29,11 +30,14 @@ config = {
     'log_level': 'info',
     'log_to_disk': False,
     'blink_interval': 30000,        # lower to blink status more frequently
+    'advertising_battery_led': True,  # True - blink battery level colour while waiting for connection; False - blink blue
     'debounce_sleep': 0.15,         # for button debounce
     'sp_initial': 0.2,              # scroll settings
     'sp_accel': 0.015,              # scroll acceleration
     'sp_max': 0.02,                 # max scroll speed
-    'movement_accel_delay': 0.15    # mouse movement acceleration delay
+    'movement_accel_delay': 0.15,   # mouse movement acceleration delay
+    'pair_request_delay': 3,        # seconds to wait for the host to encrypt the link before asking it to
+    'pair_timeout': 20              # seconds without an encrypted link before disconnecting to retry
 }
 config.update(hand_config)
 
@@ -59,12 +63,18 @@ LLVL={'debug': 0, 'info': 1, 'warn': 2, 'error':3}
 logfile_handle = None
 if config['log_to_disk']:
     try:
+        # fails while USB is connected - the computer owns the drive then
         storage.remount("/",readonly=False)
-        if "logfile.log" in os.listdir():
-            os.rename("logfile.log","logfile.log.0")
-        for i in reversed(range(3)):
-            if f"logfile.log.{i}" in os.listdir():
+        # keep the last 3 runs: logfile.log.0 (newest) .. logfile.log.2 (oldest).
+        # A rename can't replace an existing file, so drop the oldest first.
+        files = os.listdir()
+        if "logfile.log.2" in files:
+            os.remove("logfile.log.2")
+        for i in (1, 0):
+            if f"logfile.log.{i}" in files:
                 os.rename(f"logfile.log.{i}",f"logfile.log.{i+1}")
+        if "logfile.log" in files:
+            os.rename("logfile.log","logfile.log.0")
         logfile_handle = open("logfile.log","w")
     except (OSError, RuntimeError):
         pass
@@ -90,6 +100,7 @@ backtrace = supervisor.get_previous_traceback()
 if backtrace is not None:
     log('error',"Previous run crashed.. backtrace follows...")
     log('error',backtrace)
+log('info',f"Start: CircuitPython {os.uname().release}, run reason: {supervisor.runtime.run_reason}, wake alarm: {alarm.wake_alarm}")
 
 
 ######################
@@ -124,6 +135,10 @@ scan_response = Advertisement()
 scan_response.complete_name = config['name']
 ble = adafruit_ble.BLERadio()
 ble.name = config['name'] # set name after connection
+if ble.connected:
+    # code.py hasn't advertised yet, so the BLE workflow accepted this connection
+    # before the mouse service existed - the buttons may not work on it
+    log('warn', "Connected before code.py started. Add CIRCUITPY_BLE_WORKFLOW = false to settings.toml")
 
 # set buttons
 left_BTN = digitalio.DigitalInOut(config['left_btn'])
@@ -192,6 +207,7 @@ def get_batt_percent(volts):
         3.54:	5,
         3.50:	0
     }
+    percent = 0  # below the lowest table entry (otherwise 'percent' is unset and the code crashes)
     for k in sorted(batt_table.keys(), reverse = True):
         v = batt_table[k]
         if volts < k:
@@ -202,14 +218,14 @@ def get_batt_percent(volts):
     return percent
 
 
-def battery_leds():
+def battery_leds(log_level='info'):
     # set green/orange/red LED based on battery state/level.
     # 3.7V lithium ion battery can be considered dead (completely discharged) at a voltage of 3.4V
     volts = battery.voltage
     percent = get_batt_percent(volts)
 
     charge_status = battery.charge_status
-    log('info',f"Voltage: {battery.voltage}V Charge: {percent}% Charging: {not charge_status}")
+    log(log_level,f"Voltage: {battery.voltage}V Charge: {percent}% Charging: {not charge_status}")
     #if volts > 3.7:
     if charge_status:
         green_led.value = False  # turn on LED
@@ -230,8 +246,72 @@ def leds_off():
     red_led.value = True  # reset LED status
 
 
+# Signals that the host connected but the link could not be encrypted
+def pairing_error_leds():
+    leds_off()
+    for _ in range(3):
+        red_led.value = False
+        time.sleep(0.2)
+        red_led.value = True
+        time.sleep(0.2)
+
+
+# HID reports are only delivered over an encrypted (paired) link. The
+# host sometimes reconnects without encrypting it - the ring then shows
+# as connected but the buttons do nothing. Wait for encryption, ask the
+# host for it if it doesn't come, and drop the link if it still fails so
+# the host reconnects from scratch. Returns True when the link is usable.
+def ensure_paired():
+    start = time.monotonic()
+    pair_requested = False
+    blue_led.value = False  # solid blue while securing the link
+    while ble.connected:
+        connections = ble.connections
+        if not connections:
+            break
+        connection = connections[0]
+        try:
+            paired = connection.paired
+        except ConnectionError:
+            break   # link dropped between checks
+        if paired:
+            log('info', f"Link encrypted after {time.monotonic() - start:.1f}s")
+            leds_off()
+            return True
+        elapsed = time.monotonic() - start
+        if not pair_requested and elapsed >= config['pair_request_delay']:
+            pair_requested = True
+            log('warn', "Link not encrypted, requesting pairing")
+            try:
+                connection.pair()   # blocks until pairing succeeds, fails or the link drops
+            except (_bleio.BluetoothError, ConnectionError) as e:
+                log('warn', f"Pairing request failed: {e}")
+        elif elapsed >= config['pair_timeout']:
+            log('error', "No encrypted link, disconnecting. If this repeats, remove the ring in the host's Bluetooth settings and pair again")
+            try:
+                connection.disconnect()
+            except ConnectionError:
+                pass
+            pairing_error_leds()
+            # give the disconnect time to complete before advertising again
+            wait_until = time.monotonic() + 5
+            while ble.connected and time.monotonic() < wait_until:
+                time.sleep(0.1)
+            break
+        else:
+            time.sleep(0.1)
+    leds_off()
+    return False
+
+
 # Deep Sleep
 def enter_sleep():
+    # Disconnect cleanly so the host isn't left waiting for the link to time out
+    for connection in ble.connections:
+        try:
+            connection.disconnect()
+        except ConnectionError:
+            pass
     leds_off()
     time.sleep(0.2)
     red_led.value = False
@@ -245,14 +325,25 @@ def enter_sleep():
     blue_led.value = False
     time.sleep(0.2)
     blue_led.value = True
-    # Set up a wakeup alarm
+    # Set up wakeup alarms
     if config['mouse_movement']:
-        switch_alarm = alarm.pin.PinAlarm(pin=board.D0, value=False, edge=False, pull=True) # fake pin, not connected
+        wake_alarms = (alarm.pin.PinAlarm(pin=board.D0, value=False, edge=False, pull=True),) # fake pin, not connected
     else:
-        switch_alarm = alarm.pin.PinAlarm(pin=config['power_btn'], value=False, edge=False, pull=True)
-    # Enter sleep until the alarm is triggered
+        # wake on left or right click. Wait until both are released first,
+        # otherwise the button held to enter sleep would wake the ring at once
+        while left_BTN.value is False or right_BTN.value is False:
+            time.sleep(0.01)
+        time.sleep(0.2)  # let the contacts settle
+        left_BTN.deinit()   # free the pins for the wake alarms
+        right_BTN.deinit()
+        # at most 2 pin alarms keep the nRF52840's low-power pin sensing in sleep
+        wake_alarms = (
+            alarm.pin.PinAlarm(pin=config['left_btn'], value=False, edge=False, pull=True),
+            alarm.pin.PinAlarm(pin=config['right_btn'], value=False, edge=False, pull=True),
+        )
+    # Enter sleep until an alarm is triggered
     log('info', "Enter to Deep Sleep")
-    alarm.exit_and_deep_sleep_until_alarms(switch_alarm)
+    alarm.exit_and_deep_sleep_until_alarms(*wake_alarms)
 
 
 ###########
@@ -270,10 +361,13 @@ while True:
             if time.monotonic() - last_activity_time > IDLE_TIMEOUT:
                 enter_sleep()
 
-            log('info',"Connecting...")
-            blue_led.value = False
+            log('debug',"Connecting...")
+            if config['advertising_battery_led']:
+                battery_leds('debug')  # blink in the battery level colour
+            else:
+                blue_led.value = False
             time.sleep(0.5)
-            blue_led.value = True
+            leds_off()
             time.sleep(0.5)
             # check if mouse movement is not set. If yes then skip Deep Sleep by click
             if not config['mouse_movement']:
@@ -291,6 +385,9 @@ while True:
         # Now we're connected
         ble.stop_advertising()
         log('info',f"Connected {ble.connections}")
+
+    if not ensure_paired():
+        continue  # link dropped or was not secured - advertise again
 
     while ble.connected:
 
